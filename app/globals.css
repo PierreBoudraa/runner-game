@@ -54,6 +54,12 @@ body {
     0 18px 50px rgba(0, 0, 0, 0.55);
 }
 
+/* calque WebGL placé exactement sous le canvas du jeu (runner 3D) */
+.stage canvas.gl-layer {
+  position: absolute;
+  box-shadow: none;
+}
+
 .topbar {
   position: absolute;
   top: max(10px, env(safe-area-inset-top));

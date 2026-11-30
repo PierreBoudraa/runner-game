@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "La Grande Course — Chats contre Chiens",
-  description: "Moustache ou Brutus fuit l'Aspirateur à travers le quartier : saute, roule, esquive et ramasse les croquettes.",
+  description: "Duc Moustache fuit l'Aspirateur à travers le quartier : saute, roule, esquive et ramasse les croquettes.",
 };
 
 export const viewport: Viewport = {
