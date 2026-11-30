@@ -50,6 +50,8 @@ export class Input {
     c.addEventListener("pointerup", this.pu);
     c.addEventListener("pointercancel", this.pu);
     c.style.touchAction = "none";
+    // sur téléphone / tablette, on affiche les boutons tactiles dès le départ
+    this.touchUsed = window.matchMedia?.("(pointer: coarse)").matches ?? false;
   }
 
   private kd = (e: KeyboardEvent) => {

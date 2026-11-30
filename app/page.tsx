@@ -7,7 +7,7 @@ export default function Home() {
   return (
     <GameShell
       title="La Grande Course"
-      subtitle="L'Aspirateur s'est réveillé et il veut tout avaler ! Fuis à travers le quartier : saute les cartons, roule sous le linge, esquive les camionnettes."
+      subtitle="L'Aspirateur s'est réveillé et il veut tout avaler ! Fuis à travers le quartier : saute les cartons, roule sous les barrières, esquive les camionnettes."
       storageKey="runner"
       accent="#7dff8a"
       heroes={["hero-moustache", "hero-aspirateur", "hero-brutus"]}

@@ -4,17 +4,18 @@ import { Loop, approach, chance, clamp, lerp, pick, rand, type Game, type GameHo
 import { Fx } from "../engine/fx";
 import { Input, type Dir } from "../engine/input";
 import { Stage } from "../engine/stage";
-import { C, croquette, heart, sprite, star, text, toonRect } from "../engine/toon";
+import { C, croquette, sprite, star, text, toonRect } from "../engine/toon";
 
 const W = 600;
 const H = 900;
 
 // caméra (unités du monde ≈ pixels à la profondeur du joueur / 2)
-const HORIZON = 250;
-const CAM_H = 265;
-const CAM_Z = -200;
+const HORIZON = 225;
+const CAM_H = 340;
+const CAM_Z = -265;
 const FOCAL = 400;
-const FAR = 3400;
+const FAR = 3200;
+const FADE = 700; // les objets lointains apparaissent en fondu
 
 const LANE = 115;
 const LANES = [-LANE, 0, LANE];
@@ -32,11 +33,16 @@ type Ob = { kind: ObKind; lane: number; z: number; len: number; color: string; s
 type Coin = { lane: number; x: number; z: number; y: number; taken: boolean; fly: number };
 type PowerKind = "magnet" | "boots" | "shield" | "x2";
 type Power = { lane: number; z: number; kind: PowerKind; taken: boolean };
+/** Zone (en distance absolue) qu'une camionnette rend infranchissable dans sa voie. */
+type Block = { lane: number; a: number; b: number; group: number };
 type Deco = { side: -1 | 1; z: number; kind: "house" | "tree" | "lamp" | "hydrant"; w: number; h: number; d: number; color: string; roof: string };
 
 const HOUSE_COLORS = ["#ffb3c7", "#9fd8ff", "#ffe08a", "#b8f2a6", "#d4b8ff", "#ffc89a"];
 const ROOF_COLORS = ["#d7263d", "#5a2399", "#2f6fdb", "#7a4a22"];
 const VAN_COLORS = ["#f5f5f5", "#ffd54a", "#7fd1ff", "#ff8a80"];
+
+const POWER_COLORS: Record<PowerKind, string> = { magnet: "#ff9b9b", boots: "#7dff8a", shield: "#7fe0ff", x2: "#ffcf3f" };
+const POWER_NAMES: Record<PowerKind, string> = { magnet: "Aimant", boots: "Super saut", shield: "Bouclier", x2: "Score x2" };
 
 const SONG: Song = {
   bpm: 152,
@@ -89,6 +95,8 @@ class RunnerGame implements Game {
   private powers: Power[] = [];
   private deco: Deco[] = [];
   private nextRow = 900;
+  private blocks: Block[] = [];
+  private rowId = 0;
   private nextDeco = [0, 0];
   // bonus
   private magnet = 0;
@@ -131,6 +139,7 @@ class RunnerGame implements Game {
     this.powers = [];
     this.deco = [];
     this.nextRow = 1500;
+    this.blocks = [];
     this.nextDeco = [0, 0];
     this.magnet = 0;
     this.boots = 0;
@@ -264,8 +273,37 @@ class RunnerGame implements Game {
     this.nextDeco[side < 0 ? 0 : 1] = z + gap;
   }
 
-  private laneFree(lane: number, z0: number, z1: number) {
-    return !this.obs.some((o) => o.lane === lane && o.z < z1 && o.z + o.len > z0);
+  /**
+   * Une camionnette n'est ajoutée que si elle laisse toujours une voie libre :
+   * au plus deux camionnettes par rangée, et jamais de chevauchement (marge comprise)
+   * avec celles d'une autre rangée. Pour une camionnette qui roule vers nous, on compte
+   * toute la distance qu'elle balaie avant de nous croiser.
+   */
+  private tryVan(lane: number, z: number, len: number, speed: number, group: number) {
+    const meet = speed > 0 ? (z * this.speed) / (this.speed + speed) : z;
+    const a = this.dist + meet - 60;
+    const b = this.dist + z + len + 40;
+    const MARGIN = 420; // de quoi changer deux fois de voie à pleine vitesse
+    // rien d'autre ne doit se trouver dans la zone que la camionnette occupe ou balaie
+    if (this.obs.some((o) => o.lane === lane && o.z < z + len + 60 && o.z + o.len > meet - 60)) return false;
+    const same = this.blocks.filter((k) => k.group === group);
+    if (same.length >= 2 || same.some((k) => k.lane === lane)) return false;
+    if (this.blocks.some((k) => k.group !== group && k.a < b + MARGIN && k.b > a - MARGIN)) return false;
+    this.blocks.push({ lane, a, b, group });
+    this.coins = this.coins.filter((c) => !(c.lane === lane && c.z > meet - 60 && c.z < z + len + 60));
+    this.powers = this.powers.filter((pw) => !(pw.lane === lane && pw.z > meet - 60 && pw.z < z + len + 60));
+    this.obs.push({ kind: "van", lane, z, len, color: pick(VAN_COLORS), speed, hit: false });
+    return true;
+  }
+
+  /** Vrai si une camionnette occupe (ou balaiera) cette portion de voie. */
+  private vanAt(lane: number, z0: number, z1: number) {
+    return this.blocks.some((k) => k.lane === lane && k.a < this.dist + z1 + 40 && k.b > this.dist + z0 - 40);
+  }
+
+  private addOb(kind: ObKind, lane: number, z: number, len: number, color: string) {
+    if (this.vanAt(lane, z, z + len)) return;
+    this.obs.push({ kind, lane, z, len, color, speed: 0, hit: false });
   }
 
   private spawnRow(z: number) {
@@ -274,40 +312,44 @@ class RunnerGame implements Game {
     const lanes = [0, 1, 2].sort(() => Math.random() - 0.5);
     const free = lanes[0];
     const coinLine = (lane: number, z0: number, n: number, yFn: (i: number) => number = () => 0) => {
-      for (let i = 0; i < n; i++) this.coins.push({ lane, x: LANES[lane], z: z0 + i * 70, y: 35 + yFn(i), taken: false, fly: 0 });
+      for (let i = 0; i < n; i++) {
+        const cz = z0 + i * 70;
+        if (!this.vanAt(lane, cz, cz)) this.coins.push({ lane, x: LANES[lane], z: cz, y: 35 + yFn(i), taken: false, fly: 0 });
+      }
     };
     if (r < 0.22) {
       // carton à sauter, croquettes en arc par-dessus
       const l = lanes[1];
-      this.obs.push({ kind: "low", lane: l, z, len: 50, color: "#c98b4c", speed: 0, hit: false });
+      this.addOb("low", l, z, 50, "#c98b4c");
       coinLine(l, z - 140, 5, (i) => Math.sin((i / 4) * Math.PI) * 120);
-      if (chance(0.4 + lvl * 0.4)) this.obs.push({ kind: "low", lane: lanes[2], z, len: 50, color: "#c98b4c", speed: 0, hit: false });
+      if (chance(0.4 + lvl * 0.4)) this.addOb("low", lanes[2], z, 50, "#c98b4c");
     } else if (r < 0.42) {
       // corde à linge : on roule dessous
       const l = lanes[1];
-      this.obs.push({ kind: "high", lane: l, z, len: 30, color: pick(["#ff5fa2", "#4fb3ff", "#ffe066"]), speed: 0, hit: false });
-      if (chance(0.5)) this.obs.push({ kind: chance(0.5) ? "high" : "low", lane: lanes[2], z, len: 40, color: "#c98b4c", speed: 0, hit: false });
+      this.addOb("high", l, z, 30, "#ffe066");
+      if (chance(0.5)) this.addOb(chance(0.5) ? "high" : "low", lanes[2], z, 40, "#c98b4c");
       coinLine(free, z - 100, 4);
     } else if (r < 0.72) {
       // camionnettes : une ou deux voies bloquées sur une longue distance
       const n = chance(0.35 + lvl * 0.35) ? 2 : 1;
+      const group = ++this.rowId;
       for (let i = 1; i <= n; i++) {
-        const moving = chance(0.25 + lvl * 0.3);
-        if (!this.laneFree(lanes[i], z - 200, z + 600)) continue;
-        this.obs.push({ kind: "van", lane: lanes[i], z: z + (i - 1) * rand(0, 160), len: 380, color: pick(VAN_COLORS), speed: moving ? rand(160, 260) : 0, hit: false });
+        // deux camionnettes côte à côte restent immobiles pour que la voie libre reste lisible
+        const moving = n === 1 && chance(0.3 + lvl * 0.3);
+        this.tryVan(lanes[i], z + (i - 1) * rand(0, 160), 380, moving ? rand(160, 260) : 0, group);
       }
       coinLine(free, z, 7);
     } else if (r < 0.9) {
       // ligne de croquettes en zigzag
       const l = lanes[0];
       coinLine(l, z, 8);
-      if (chance(0.5 + lvl * 0.3)) this.obs.push({ kind: "low", lane: lanes[1], z: z + 200, len: 50, color: "#c98b4c", speed: 0, hit: false });
+      if (chance(0.5 + lvl * 0.3)) this.addOb("low", lanes[1], z + 200, 50, "#c98b4c");
     } else {
-      this.obs.push({ kind: "low", lane: lanes[1], z, len: 50, color: "#c98b4c", speed: 0, hit: false });
-      this.obs.push({ kind: "high", lane: lanes[2], z, len: 30, color: "#ffe066", speed: 0, hit: false });
+      this.addOb("low", lanes[1], z, 50, "#c98b4c");
+      this.addOb("high", lanes[2], z, 30, "#ffe066");
       coinLine(free, z - 60, 4);
     }
-    if (chance(0.09)) {
+    if (chance(0.09) && !this.vanAt(free, z + 260, z + 260)) {
       const kind = pick(["magnet", "boots", "shield", "x2"] as const);
       this.powers.push({ lane: free, z: z + 260, kind, taken: false });
     }
@@ -373,7 +415,8 @@ class RunnerGame implements Game {
       if (this.py <= 0) {
         this.py = 0;
         this.vy = 0;
-        this.fx.puff(W / 2, H - 120, 3);
+        const f = this.proj(this.px, 0, 0);
+        this.fx.puff(f.x, f.y, 3);
       }
     }
     this.slideT = Math.max(0, this.slideT - dt);
@@ -404,6 +447,7 @@ class RunnerGame implements Game {
       while (this.nextDeco[i] < FAR) this.spawnDeco(side, this.nextDeco[i]);
     }
     this.obs = this.obs.filter((o) => o.z + o.len > CAM_Z);
+    this.blocks = this.blocks.filter((k) => k.b > this.dist - 100);
     this.coins = this.coins.filter((c) => c.z > CAM_Z && !c.taken);
     this.powers = this.powers.filter((p) => p.z > CAM_Z && !p.taken);
     this.deco = this.deco.filter((d) => d.z + d.d > CAM_Z);
@@ -690,35 +734,44 @@ class RunnerGame implements Game {
       }
     } else if (o.kind === "high") {
       if (o.z < CAM_Z + 30) return;
-      // deux poteaux + une corde à linge avec chaussettes
-      this.box(ctx, lx - 56, lx - 48, 0, 150, o.z, o.z + 8, "#7a4a22", "#5a3416", "#8b5a2b", 2);
-      this.box(ctx, lx + 48, lx + 56, 0, 150, o.z, o.z + 8, "#7a4a22", "#5a3416", "#8b5a2b", 2);
-      const a = this.proj(lx - 52, 140, o.z);
-      const b = this.proj(lx + 52, 140, o.z);
-      const s = a.s;
-      ctx.strokeStyle = C.ink;
-      ctx.lineWidth = Math.max(1, 3 * s);
+      // barrière de chantier rayée posée haut : on roule dessous
+      this.box(ctx, lx - 60, lx - 50, 0, 160, o.z, o.z + 10, "#6b6f7a", "#4a4f58", "#8a8f9a", 2);
+      this.box(ctx, lx + 50, lx + 60, 0, 160, o.z, o.z + 10, "#6b6f7a", "#4a4f58", "#8a8f9a", 2);
+      const tl = this.proj(lx - 62, 150, o.z);
+      const br = this.proj(lx + 62, 90, o.z);
+      const s = tl.s;
+      const w = br.x - tl.x;
+      const h = br.y - tl.y;
+      ctx.save();
       ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.quadraticCurveTo((a.x + b.x) / 2, a.y + 10 * s, b.x, b.y);
-      ctx.stroke();
-      // linge (le bas est à ~62 de haut : il faut rouler dessous)
-      const items = 3;
-      for (let i = 0; i < items; i++) {
-        const k = (i + 0.5) / items;
-        const x = lerp(a.x, b.x, k);
-        const y = lerp(a.y, b.y, k) + 6 * s;
-        const sw = Math.sin(this.t * 4 + i) * 3 * s;
-        const w = 26 * s;
-        const h = 64 * s;
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.rotate(sw * 0.01);
-        toonRect(ctx, -w / 2, 0, w, h * 0.7, 3 * s, i === 1 ? "#ffffff" : o.color, Math.max(1, 3 * s));
-        toonRect(ctx, -w / 2, h * 0.5, w * 1.5, h * 0.25, 6 * s, i === 1 ? "#ffffff" : o.color, Math.max(1, 3 * s));
-        ctx.fillStyle = i === 1 ? "#4fb3ff" : "rgba(255,255,255,0.6)";
-        ctx.fillRect(-w / 2 + 2 * s, h * 0.15, w - 4 * s, 6 * s);
-        ctx.restore();
+      ctx.rect(tl.x, tl.y, w, h);
+      ctx.clip();
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(tl.x, tl.y, w, h);
+      ctx.fillStyle = C.red;
+      const step = 26 * s;
+      for (let x = tl.x - h; x < br.x + h; x += step * 2) {
+        ctx.beginPath();
+        ctx.moveTo(x, br.y);
+        ctx.lineTo(x + step, br.y);
+        ctx.lineTo(x + step + h, tl.y);
+        ctx.lineTo(x + h, tl.y);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+      ctx.lineWidth = Math.max(1, 4 * s);
+      ctx.strokeStyle = C.ink;
+      ctx.strokeRect(tl.x, tl.y, w, h);
+      // feux clignotants
+      const on = Math.floor(this.t * 4 + o.lane) % 2 === 0;
+      for (const x of [tl.x, br.x]) {
+        ctx.beginPath();
+        ctx.arc(x, tl.y - 8 * s, 8 * s, 0, Math.PI * 2);
+        ctx.fillStyle = on ? "#ffb020" : "#7a5a20";
+        ctx.fill();
+        ctx.lineWidth = Math.max(1, 2 * s);
+        ctx.stroke();
       }
     } else {
       // camionnette de livraison
@@ -781,24 +834,97 @@ class RunnerGame implements Game {
     croquette(ctx, p.x, p.y, 16 * p.s, this.t * 3 + c.z * 0.01);
   }
 
+  private powerIcon(ctx: CanvasRenderingContext2D, kind: PowerKind, x: number, y: number, r: number) {
+    const lw = Math.max(1.5, r * 0.14);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    // pastille de fond
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fillStyle = POWER_COLORS[kind];
+    ctx.fill();
+    ctx.lineWidth = lw;
+    ctx.strokeStyle = C.ink;
+    ctx.stroke();
+    if (kind === "magnet") {
+      // aimant en fer à cheval
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.38, -r * 0.45);
+      ctx.lineTo(-r * 0.38, -r * 0.05);
+      ctx.arc(0, -r * 0.05, r * 0.38, Math.PI, 0, true);
+      ctx.lineTo(r * 0.38, -r * 0.45);
+      ctx.lineWidth = r * 0.42;
+      ctx.strokeStyle = C.ink;
+      ctx.stroke();
+      ctx.lineWidth = r * 0.26;
+      ctx.strokeStyle = "#e8323f";
+      ctx.stroke();
+      ctx.fillStyle = "#e6ecf5";
+      ctx.lineWidth = lw * 0.7;
+      ctx.strokeStyle = C.ink;
+      for (const sd of [-1, 1]) {
+        ctx.fillRect(sd * r * 0.38 - r * 0.17, -r * 0.66, r * 0.34, r * 0.2);
+        ctx.strokeRect(sd * r * 0.38 - r * 0.17, -r * 0.66, r * 0.34, r * 0.2);
+      }
+    } else if (kind === "boots") {
+      // ressort + flèche vers le haut
+      ctx.strokeStyle = C.ink;
+      ctx.lineWidth = lw * 1.2;
+      ctx.beginPath();
+      for (let i = 0; i <= 6; i++) ctx.lineTo((i % 2 ? 1 : -1) * r * 0.32, r * 0.6 - i * r * 0.12);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.78);
+      ctx.lineTo(r * 0.44, -r * 0.22);
+      ctx.lineTo(-r * 0.44, -r * 0.22);
+      ctx.closePath();
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+      ctx.lineWidth = lw;
+      ctx.stroke();
+    } else if (kind === "shield") {
+      // collier à pics
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.5, 0, Math.PI * 2);
+      ctx.lineWidth = r * 0.34;
+      ctx.strokeStyle = C.ink;
+      ctx.stroke();
+      ctx.lineWidth = r * 0.22;
+      ctx.strokeStyle = C.red;
+      ctx.stroke();
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * r * 0.5, Math.sin(a) * r * 0.5, r * 0.09, 0, Math.PI * 2);
+        ctx.fillStyle = "#e6e6e6";
+        ctx.fill();
+      }
+    } else {
+      star(ctx, 0, 0, r * 0.72, C.goldLight, 0, lw);
+      text(ctx, "x2", 0, r * 0.06, r * 0.62, C.ink, { lw: 0 });
+    }
+    ctx.restore();
+  }
+
   private drawPower(ctx: CanvasRenderingContext2D, pw: Power) {
     if (pw.z < CAM_Z + 40) return;
-    const p = this.proj(LANES[pw.lane], 60 + Math.sin(this.t * 4) * 10, pw.z);
+    const p = this.proj(LANES[pw.lane], 70 + Math.sin(this.t * 4) * 10, pw.z);
     const s = p.s;
+    const base = ctx.globalAlpha;
     ctx.save();
-    ctx.globalAlpha = 0.5;
-    star(ctx, p.x, p.y, 44 * s, "#ffffff", this.t * 2, 0);
+    ctx.globalAlpha = base * (0.45 + Math.sin(this.t * 8) * 0.15);
+    star(ctx, p.x, p.y, 58 * s, "#ffffff", this.t * 2, 0);
     ctx.restore();
-    const col = { magnet: "#ff6b6b", boots: "#7dff8a", shield: "#7fe0ff", x2: "#ffcf3f" }[pw.kind];
-    toonRect(ctx, p.x - 26 * s, p.y - 26 * s, 52 * s, 52 * s, 14 * s, col, Math.max(1, 4 * s));
-    const label = { magnet: "U", boots: "↑", shield: "O", x2: "x2" }[pw.kind];
-    text(ctx, label, p.x, p.y + 3 * s, 30 * s, "#fff", { lw: Math.max(1, 5 * s) });
+    this.powerIcon(ctx, pw.kind, p.x, p.y, 34 * s);
+    if (pw.z < 1600) text(ctx, POWER_NAMES[pw.kind], p.x, p.y + 52 * s, Math.max(11, 22 * s), "#fff");
   }
 
   /** Héros vu de dos, dessiné à la main (pattes, cape ou collier, queue). */
   private drawHero(ctx: CanvasRenderingContext2D) {
     const p = this.proj(this.px, this.py, 0);
-    const s = p.s * 0.52;
+    const s = p.s * 0.42;
     const cat = this.hero === "cat";
     const body = cat ? C.catPurple : C.dogYellow;
     const dark = cat ? C.catDark : "#c98a0a";
@@ -1094,18 +1220,20 @@ class RunnerGame implements Game {
     croquette(ctx, 200, 42, 13, this.t);
     text(ctx, String(this.kibble), 220, 44, 24, "#ffd29a", { align: "left" });
     text(ctx, `${Math.floor(this.dist / 10)} m`, 28, 92, 18, "#fff", { align: "left", alpha: 0.85 });
-    let y = 128;
-    const bars: [string, number, number, string][] = [];
-    if (this.magnet > 0) bars.push(["Aimant", this.magnet, 10, "#ff6b6b"]);
-    if (this.boots > 0) bars.push(["Super saut", this.boots, 10, "#7dff8a"]);
-    if (this.x2 > 0) bars.push(["Score x2", this.x2, 12, "#ffcf3f"]);
-    for (const [label, v, max, col] of bars) {
-      toonRect(ctx, 16, y - 11, 140, 22, 11, "rgba(0,0,0,0.35)", 0);
-      toonRect(ctx, 16, y - 11, (140 * v) / max, 22, 11, col, 0);
-      text(ctx, label, 86, y + 1, 14, "#fff");
-      y += 30;
+    let y = 136;
+    const active: [PowerKind, number, number][] = [];
+    if (this.magnet > 0) active.push(["magnet", this.magnet, 10]);
+    if (this.boots > 0) active.push(["boots", this.boots, 10]);
+    if (this.x2 > 0) active.push(["x2", this.x2, 12]);
+    if (this.shield) active.push(["shield", 1, 1]);
+    for (const [kind, v, max] of active) {
+      const ending = v < 2 && kind !== "shield" && Math.floor(this.t * 8) % 2 === 0;
+      toonRect(ctx, 14, y - 20, 196, 40, 20, "rgba(26,16,32,0.6)", 0);
+      toonRect(ctx, 56, y + 6, 144 * (v / max), 8, 4, ending ? "#ffffff" : POWER_COLORS[kind], 0);
+      this.powerIcon(ctx, kind, 34, y, 17);
+      text(ctx, kind === "shield" ? "Bouclier (1 choc)" : POWER_NAMES[kind], 58, y - 5, 16, "#fff", { align: "left" });
+      y += 48;
     }
-    if (this.shield) heart(ctx, 30, y + 4, 22, "#7fe0ff");
   }
 
   private render() {
@@ -1116,14 +1244,25 @@ class RunnerGame implements Game {
     const night = this.palette().night;
     this.drawWorld(ctx);
 
-    type D = { z: number; draw: () => void };
+    // end : bout arrière de l'objet ; une fois dépassé par le héros, il s'efface vite
+    type D = { z: number; end?: number; draw: () => void };
     const list: D[] = [];
-    for (const d of this.deco) list.push({ z: d.z + (d.kind === "house" ? d.d * 0.5 : 0), draw: () => this.drawDeco(ctx, d, night) });
-    for (const o of this.obs) list.push({ z: o.z + o.len * 0.5, draw: () => this.drawObstacle(ctx, o) });
-    for (const c of this.coins) list.push({ z: c.z, draw: () => this.drawCoin(ctx, c) });
-    for (const p of this.powers) list.push({ z: p.z, draw: () => this.drawPower(ctx, p) });
+    // maisons : triées par leur fond, pour passer derrière ce qui est plus près de la route
+    for (const d of this.deco) list.push({ z: d.z + d.d, draw: () => this.drawDeco(ctx, d, night) });
+    // un obstacle qui longe le héros est dessiné derrière lui
+    for (const o of this.obs) list.push({ z: o.z < 0 && o.z + o.len > 0 ? 1 : o.z + Math.min(o.len, 60) * 0.5, end: o.z + o.len, draw: () => this.drawObstacle(ctx, o) });
+    for (const c of this.coins) list.push({ z: c.z, end: c.z, draw: () => this.drawCoin(ctx, c) });
+    for (const p of this.powers) list.push({ z: p.z, end: p.z, draw: () => this.drawPower(ctx, p) });
     list.push({ z: 0, draw: () => (this.mode === "caught" ? this.drawCaughtHero(ctx) : this.drawHero(ctx)) });
-    list.sort((a, b) => b.z - a.z).forEach((d) => d.draw());
+    list
+      .sort((a, b) => b.z - a.z)
+      .forEach((d) => {
+        const passed = d.end === undefined ? 1 : clamp((d.end + 50) / 90, 0, 1);
+        ctx.globalAlpha = clamp((FAR - d.z) / FADE, 0, 1) * passed;
+        if (ctx.globalAlpha <= 0.01) return;
+        d.draw();
+      });
+    ctx.globalAlpha = 1;
 
     this.drawChaser(ctx);
     this.fx.draw(ctx);
